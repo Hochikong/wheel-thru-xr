@@ -1,8 +1,9 @@
-# PSP Desk Portal
+# Wheel Thru XR
 
-PC-side **OpenXR implicit API layer** that adds *passthrough windows* (alpha cut-outs) to
-OpenXR games running on **PICO Connect / PicoStreamingXR** with a **PICO Space Pro** headset
-(consumer firmware, PC streaming mode). Built and tested with **iRacing** (D3D11, native OpenXR).
+A PC-side **OpenXR implicit layer** that cuts world-anchored *passthrough windows* (per-pixel alpha
+cut-outs) into VR games streamed to a **PICO Space Pro** via **PICO Connect / PicoStreamingXR** —
+built and tested with **iRacing** (D3D11, native OpenXR), with an in-world controller toolbar,
+profile slots, per-car auto-switching and a launcher.
 
 A "passthrough window" is a world-anchored or head-locked plane (rounded rectangle, ellipse or
 free-form polygon) where the layer forces the game's projection layer to `ALPHA_BLEND` and writes
@@ -92,3 +93,7 @@ Layer log: `%LOCALAPPDATA%\PSPDeskPortal\logs\layer.log`.
 - Per-car auto-switch relies on reading iRacing's official shared memory (irsdk, read-only) from
   an external PowerShell watcher; no injection into the game process.
 - No warranty. Use at your own risk.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
