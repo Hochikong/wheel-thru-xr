@@ -16,7 +16,15 @@ param(
 )
 
 $root = Split-Path -Parent $PSScriptRoot
-$manifest = Join-Path $root 'build\portal\portal\layer\pspportal_layer.json'
+# Layer folder: repository build output (build\portal\portal\layer) or release package layout (layer\).
+function Find-LayerDir {
+    foreach ($c in @((Join-Path $root 'build\portal\portal\layer'), (Join-Path $root 'layer'), $root)) {
+        if ((Test-Path (Join-Path $c 'pspportal_layer.json')) -and (Test-Path (Join-Path $c 'pspportal_layer.dll'))) { return $c }
+    }
+    return (Join-Path $root 'build\portal\portal\layer')
+}
+$layerDir = Find-LayerDir
+$manifest = Join-Path $layerDir 'pspportal_layer.json'
 $keyUser = 'HKCU:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
 $keyMachine = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
 $key = if ($Machine) { $keyMachine } else { $keyUser }

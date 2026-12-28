@@ -1,6 +1,7 @@
 # build outputs (CMake / OpenXR SDK build / shortcuts)
 /build/
 /out/
+/dist/
 # third-party clones fetched by scripts (OpenXR-SDK-Source, OpenXR-Tracing)
 /third_party/
 # runtime and test logs (local only)

@@ -14,8 +14,13 @@ param([switch]$Check, [switch]$Fix, [switch]$Launch)
 
 $ErrorActionPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
-$layerDll = Join-Path $root 'build\portal\portal\layer\pspportal_layer.dll'
-$manifest = Join-Path $root 'build\portal\portal\layer\pspportal_layer.json'
+# Layer folder: repository build output (build\portal\portal\layer) or release package layout (layer\).
+$layerDir = (Join-Path $root 'build\portal\portal\layer')
+foreach ($c in @((Join-Path $root 'build\portal\portal\layer'), (Join-Path $root 'layer'), $root)) {
+    if ((Test-Path (Join-Path $c 'pspportal_layer.json')) -and (Test-Path (Join-Path $c 'pspportal_layer.dll'))) { $layerDir = $c; break }
+}
+$layerDll = Join-Path $layerDir 'pspportal_layer.dll'
+$manifest = Join-Path $layerDir 'pspportal_layer.json'
 $implicitKey = 'HKCU:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
 $runtimeKey = 'HKLM:\SOFTWARE\Khronos\OpenXR\1'
 $picoRuntimeDir = 'C:\Program Files\PICO Streaming Service\openxr_runtime_pc\PicoStreamingXRRuntime'

@@ -1,5 +1,7 @@
 # Wheel Thru XR
 
+**English** | [简体中文](README.zh-CN.md)
+
 A PC-side **OpenXR implicit layer** that cuts world-anchored *passthrough windows* (per-pixel alpha
 cut-outs) into VR games streamed to a **PICO Space Pro** via **PICO Connect / PicoStreamingXR** —
 built and tested with **iRacing** (D3D11, native OpenXR), with an in-world controller toolbar,
@@ -14,6 +16,18 @@ VR with the PICO controllers through an in-world toolbar.
 > Scope notes: no VST pixel access / no digital zoom of the passthrough image (VST is composited
 > on the headset at true world scale); this is a pure alpha mask. PC only — nothing is installed
 > on the headset. Not affiliated with PICO or iRacing.
+
+## Screenshots
+
+![A real desk monitor seen through a passthrough window; in-world toolbar with polygon drawing armed](docs/images/show1.png)
+
+*A real monitor seen through an alpha passthrough window (green outline = active matte); the in-world
+toolbar in edit mode (`Ctrl+Alt+T`), polygon drawing armed (cyan ray cursor visible).*
+
+![The real racing wheel and button box seen through a passthrough window in iRacing](docs/images/show2.png)
+
+*iRacing cockpit: the real steering wheel, button box and display on the desk are visible through a
+rounded-rectangle passthrough window aligned with the virtual cockpit.*
 
 ## Features
 
@@ -85,6 +99,12 @@ Requirements: Visual Studio 2022 (MSVC v143, CMake, Windows SDK 10.0.22621), Git
 Environment variables (layer): `PSP_APPS`, `PSP_DISABLE_LAYER`, `PSP_FORCE_BLEND`, `PSP_ALPHA_PASS`,
 `PSP_HOLE`, `PSP_FEATHER`, `PSP_HOLE_DIST`, `PSP_MATTE_FILE`, `PSP_TOOLBAR=1`.
 Layer log: `%LOCALAPPDATA%\PSPDeskPortal\logs\layer.log`.
+
+## Download
+
+Pre-built release packages (layer DLL + manifest + runtime scripts) are attached to the
+[Releases](../../releases) page. Unzip anywhere and run `scripts\psp_launcher.cmd` (it finds the
+`layer\` folder next to `scripts\` and can register the layer / fix the iRacing ini for you).
 
 ## Status / limitations
 
