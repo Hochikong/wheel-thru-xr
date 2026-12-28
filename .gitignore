@@ -1,0 +1,13 @@
+# build outputs (CMake / OpenXR SDK build / shortcuts)
+/build/
+/out/
+# third-party clones fetched by scripts (OpenXR-SDK-Source, OpenXR-Tracing)
+/third_party/
+# runtime and test logs (local only)
+/logs/
+# local test profiles / temp files
+*.user
+*.suo
+*.tmp
+.vs/
+__pycache__/

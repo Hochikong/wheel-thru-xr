@@ -1,0 +1,16 @@
+{
+  "file_format_version": "1.0.0",
+  "api_layer": {
+    "name": "XR_APILAYER_PSPDESKPORTAL_layer",
+    "library_path": ".\\pspportal_layer.dll",
+    "api_version": "1.0",
+    "implementation_version": "1",
+    "description": "PSP Desk Portal - OpenXR layer for passthrough alpha cutout overlay (PICO XR Runtime / PicoStreamingXR, D3D11)",
+    "functions": {
+      "xrNegotiateLoaderApiLayerInterface": "PSPPortal_xrNegotiateLoaderApiLayerInterface"
+    },
+    "instance_extensions": [],
+    "device_extensions": [],
+    "disable_environment": "PSP_DISABLE_LAYER"
+  }
+}
