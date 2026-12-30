@@ -18,7 +18,19 @@
 //      profile (matte.txt). Controller editing UI is the next milestone.
 //   All other applications (and all other calls) are pure pass-through.
 //
+// Backends (picked from xrGetInstanceProperties().runtimeName after xrCreateInstance; PSP_BACKEND overrides):
+//   alpha  - PICO XR Runtime (PicoStreamingXR): steps 1-3 above - force ALPHA_BLEND + layer alpha flags,
+//            write per-pixel alpha into the D3D11 colour swapchain.
+//   chroma - Virtual Desktop (VDXR): VDXR supports OPAQUE only (xrEndFrame returns
+//            XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED for ALPHA_BLEND) and has no alpha pass-through.
+//            The same matte is painted as Virtual Desktop's "VR Passthrough" chroma-key colour
+//            (default RGB 0,0,180, set in VD > Streaming > VR Passthrough > Environment > Configure) into
+//            the colour swapchain instead; the VD headset client swaps that colour for the camera image.
+//            Quest Touch controllers are bound through /interaction_profiles/oculus/touch_controller.
+//
 // Environment variables (read at instance creation):
+//   PSP_BACKEND=auto|alpha|chroma  passthrough backend (default auto: VDXR -> chroma, else alpha)
+//   PSP_KEY=R,G,B              chroma backend key colour, sRGB 0..255 (default 0,0,180 = VD deep blue)
 //   PSP_DISABLE_LAYER=1        pass-through everything (same name as manifest disable_environment)
 //   PSP_APPS=a,b               whitelist of applicationName values (default: iRacingSim64DX11)
 //   PSP_FORCE_BLEND=0          do not touch environmentBlendMode / layer flags
@@ -111,11 +123,27 @@ struct Config {
     float feather = 0.01f;
     float holeDist = 1.0f;  // metres in front of the anchor for the default matte
     bool toolbarOnStart = false;  // PSP_TOOLBAR=1: start with the edit-mode toolbar visible
+    std::string backend = "auto";        // PSP_BACKEND: auto | alpha | chroma
+    float keyRGB[3] = {0.0f, 0.0f, 180.0f};  // PSP_KEY=R,G,B (0..255 sRGB): Virtual Desktop chroma-key colour
 };
 
 Config g_cfg;
 bool g_appIsTarget = false;
 std::string g_appName;
+
+// Passthrough backend selected for this instance:
+//   Alpha  - PICO (PicoStreamingXR): force ALPHA_BLEND + layer alpha flags, write alpha = 0.
+//   Chroma - Virtual Desktop (VDXR): no alpha path at all (VDXR only supports OPAQUE and rejects
+//            any other environmentBlendMode), so paint the mask area in the Virtual Desktop
+//            "VR Passthrough" chroma-key colour instead; the VD headset client swaps that colour
+//            for the camera image.
+enum class Backend { Alpha, Chroma };
+Backend g_backend = Backend::Alpha;
+std::string g_runtimeName;
+std::string g_runtimeVersion;
+bool g_runtimeIsVDXR = false;
+
+const char* backend_name(Backend b) { return b == Backend::Chroma ? "chroma" : "alpha"; }
 
 std::string env_string(const wchar_t* name) {
     wchar_t buf[1024];
@@ -165,6 +193,19 @@ void load_config() {
     if (!dist.empty()) {
         const float d = (float)atof(dist.c_str());
         if (d >= 0.1f && d <= 20.0f) g_cfg.holeDist = d;
+    }
+    const std::string backend = env_string(L"PSP_BACKEND");
+    if (!backend.empty()) {
+        std::string b = backend;
+        for (auto& ch : b) ch = (char)tolower((unsigned char)ch);
+        if (b == "alpha" || b == "chroma" || b == "auto") g_cfg.backend = b;
+    }
+    const std::string key = env_string(L"PSP_KEY");
+    if (!key.empty()) {
+        float k[3];
+        if (sscanf_s(key.c_str(), "%f,%f,%f", &k[0], &k[1], &k[2]) == 3) {
+            for (int i = 0; i < 3; ++i) g_cfg.keyRGB[i] = std::clamp(k[i], 0.0f, 255.0f);
+        }
     }
 }
 
@@ -859,6 +900,7 @@ struct alignas(16) MaskParams {
     float drawInfo[4];              // x visible, y placed point count, z cursor valid
     float drawPts[kMaxPolyPts][4];  // placed points, anchor-plane coords (metres)
     float drawCursor[4];            // cursor on the plane, anchor-plane coords (metres)
+    float key[4];                   // chroma backend: xyz key colour (encoded for the target), w unused (pass ids carry the mode)
 };
 
 struct MaskRect {
@@ -892,6 +934,7 @@ ComPtr<ID3D11PixelShader> g_ps;
 ComPtr<ID3D11Buffer> g_cb;
 ComPtr<ID3D11BlendState> g_blendAlphaOnly;
 ComPtr<ID3D11BlendState> g_blendUi;
+ComPtr<ID3D11BlendState> g_blendChroma;  // chroma backend: src*alpha + dst*(1-alpha) on RGB, dst alpha kept
 ComPtr<ID3D11RasterizerState> g_rasterizer;
 ComPtr<ID3D11DepthStencilState> g_depthDisabled;
 bool g_pipelineTried = false;
@@ -936,6 +979,7 @@ cbuffer Params : register(b0)
     float4 g_drawInfo;                  // x visible, y placed point count, z cursor valid
     float4 g_drawPts[24];               // placed points, anchor-plane coords (metres)
     float4 g_drawCursor;                // cursor on the plane (metres)
+    float4 g_key;                       // chroma backend: xyz key colour (encoded for the target render target)
 };
 Texture2D g_uiTex : register(t0);
 SamplerState g_uiSamp : register(s0);
@@ -1020,7 +1064,7 @@ float4 PSMain(PSIn i) : SV_Target
             int np = min((int)(g_misc[k].w + 0.5), 24);
             sd = (np >= 3) ? sdPoly(p / hx, k * 12, np) * min(hx.x, hx.y) : 1.0;
         }
-        if (passId == 0)
+        if (passId == 0 || passId == 2)
         {
             float f = max(g_shape[k].w, 1e-5);
             float inside = 1.0 - smoothstep(-f, f, sd);       // 1 inside the matte
@@ -1043,6 +1087,7 @@ float4 PSMain(PSIn i) : SV_Target
         }
     }
     if (passId == 0) return float4(0.0, 0.0, 0.0, alpha);
+    if (passId == 2) return float4(g_key.rgb, 1.0 - alpha);   // chroma backend: colour = key, alpha = key amount
     if (passId == 1 && g_tbInfo.z > 0.5)
     {
         float3 d_t = float3(dot(g_tbRow0.xyz, d_eye), dot(g_tbRow1.xyz, d_eye), dot(g_tbRow2.xyz, d_eye));
@@ -1128,11 +1173,22 @@ bool is_alpha_capable_color_format(int64_t f) {
         case 28:  // R8G8B8A8_UNORM
         case 29:  // R8G8B8A8_UNORM_SRGB
         case 87:  // B8G8R8A8_UNORM
+        case 88:  // B8G8R8X8_UNORM (no alpha channel; usable for the chroma backend)
         case 91:  // B8G8R8A8_UNORM_SRGB
+        case 93:  // B8G8R8X8_UNORM_SRGB
             return true;
         default:
             return false;
     }
+}
+
+bool is_srgb_format(int64_t f) { return f == 29 || f == 91 || f == 93; }
+bool format_is_bgra(int64_t f) { return f == 87 || f == 88 || f == 91 || f == 93; }
+
+float srgb_to_linear(float c) {
+    if (c <= 0.0f) return 0.0f;
+    if (c >= 1.0f) return 1.0f;
+    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
 }
 
 bool ensure_pipeline_locked() {
@@ -1190,6 +1246,20 @@ bool ensure_pipeline_locked() {
         D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
     hr = g_device->CreateBlendState(&bui, &g_blendUi);
     if (FAILED(hr)) { psp::log_printf("[layer] alpha: CreateBlendState(ui) failed 0x%08lx", (unsigned long)hr); return false; }
+
+    // Chroma mask pass (Virtual Desktop backend): dst.rgb = key*keyAmt + dst.rgb*(1-keyAmt); alpha untouched.
+    D3D11_BLEND_DESC bch{};
+    bch.RenderTarget[0].BlendEnable = TRUE;
+    bch.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bch.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bch.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bch.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    bch.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    bch.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bch.RenderTarget[0].RenderTargetWriteMask =
+        D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    hr = g_device->CreateBlendState(&bch, &g_blendChroma);
+    if (FAILED(hr)) { psp::log_printf("[layer] alpha: CreateBlendState(chroma) failed 0x%08lx", (unsigned long)hr); return false; }
 
     // The host app leaves its own pipeline state bound (rasterizer with scissor/cull/wireframe,
     // depth-stencil, GS/HS/DS shaders, stream output...). Bind complete known states so the
@@ -1280,9 +1350,14 @@ void draw_pass_locked(ID3D11RenderTargetView* rtv, const MaskRect& rc, int passI
     g_ctx->Draw(3, 0);
 }
 
-// Alpha-only pass + visible UI pass (outline + cursor).
+// Mask pass (alpha-only for the PICO backend, key-colour blend for the Virtual Desktop chroma
+// backend) + visible UI pass (outline + cursor + toolbar).
 void draw_matte_locked(ID3D11RenderTargetView* rtv, const MaskRect& rc) {
-    draw_pass_locked(rtv, rc, 0, g_blendAlphaOnly.Get());
+    if (g_backend == Backend::Chroma) {
+        draw_pass_locked(rtv, rc, 2, g_blendChroma.Get());
+    } else {
+        draw_pass_locked(rtv, rc, 0, g_blendAlphaOnly.Get());
+    }
     draw_pass_locked(rtv, rc, 1, g_blendUi.Get());
     ID3D11ShaderResourceView* none[1] = {nullptr};
     g_ctx->PSSetShaderResources(0, 1, none);
@@ -1364,6 +1439,23 @@ bool build_mask_params_locked(const XrCompositionLayerProjectionView& pv, MaskRe
         mp.drawCursor[3] = 0.0f;
     }
 
+    // Chroma backend key colour, encoded for the swapchain format: linear for sRGB targets (the
+    // hardware converts back to sRGB on write, so keyAmount = 1 lands on the exact configured
+    // colour), raw sRGB for UNORM targets.
+    {
+        int64_t fmt = 0;
+        auto sit = g_swapchains.find((uint64_t)(uintptr_t)pv.subImage.swapchain);
+        const bool haveFmt = (sit != g_swapchains.end());
+        if (haveFmt) fmt = sit->second.format;
+        float k[3] = {g_cfg.keyRGB[0] / 255.0f, g_cfg.keyRGB[1] / 255.0f, g_cfg.keyRGB[2] / 255.0f};
+        if (g_backend == Backend::Chroma && (!haveFmt || is_srgb_format(fmt))) {
+            k[0] = srgb_to_linear(k[0]);
+            k[1] = srgb_to_linear(k[1]);
+            k[2] = srgb_to_linear(k[2]);
+        }
+        mp.key[0] = k[0]; mp.key[1] = k[1]; mp.key[2] = k[2]; mp.key[3] = 0.0f;
+    }
+
     mp.cursor[0] = g_hoverLocal[0];
     mp.cursor[1] = g_hoverLocal[1];
     mp.cursor[2] = (float)g_cursorState;
@@ -1420,7 +1512,7 @@ bool build_mask_params_locked(const XrCompositionLayerProjectionView& pv, MaskRe
     return true;
 }
 
-bool read_alpha_locked(SwapchainState& st, uint32_t img, int32_t x, int32_t y, unsigned char* outA) {
+bool read_pixel_locked(SwapchainState& st, uint32_t img, int32_t x, int32_t y, unsigned char out[4]) {
     if (!g_device || !g_ctx || img >= st.textures.size()) return false;
     if (x < 0 || y < 0 || (uint32_t)x >= st.width || (uint32_t)y >= st.height) return false;
     if (!g_staging || g_stagingFormat != st.format) {
@@ -1448,7 +1540,12 @@ bool read_alpha_locked(SwapchainState& st, uint32_t img, int32_t x, int32_t y, u
         psp::log_printf("[layer] readback: Map failed 0x%08lx", (unsigned long)hr);
         return false;
     }
-    *outA = static_cast<const unsigned char*>(map.pData)[3];
+    const unsigned char* px = static_cast<const unsigned char*>(map.pData);
+    if (format_is_bgra(st.format)) {
+        out[0] = px[2]; out[1] = px[1]; out[2] = px[0]; out[3] = px[3];
+    } else {
+        out[0] = px[0]; out[1] = px[1]; out[2] = px[2]; out[3] = px[3];
+    }
     g_ctx->Unmap(g_staging.Get(), 0);
     return true;
 }
@@ -1459,11 +1556,12 @@ void log_readback_locked(const char* tag, SwapchainState& st, const MaskRect& rc
     const int32_t cy = rc.y + (int32_t)(rc.centerUV[1] * (float)rc.h);
     const int32_t ox = rc.x + (int32_t)(0.05f * (float)rc.w);
     const int32_t oy = rc.y + (int32_t)(0.05f * (float)rc.h);
-    unsigned char aCenter = 0xEE, aOut = 0xEE;
-    const bool ok1 = read_alpha_locked(st, st.frameImageIndex, cx, cy, &aCenter);
-    const bool ok2 = read_alpha_locked(st, st.frameImageIndex, ox, oy, &aOut);
-    psp::log_printf("[layer] readback %s img=%u matteCenter(%d,%d) A=%d%s outside(%d,%d) A=%d%s", tag, st.frameImageIndex, cx, cy,
-                    (int)aCenter, ok1 ? "" : "(fail)", ox, oy, (int)aOut, ok2 ? "" : "(fail)");
+    unsigned char cC[4] = {0, 0, 0, 0}, cO[4] = {0, 0, 0, 0};
+    const bool ok1 = read_pixel_locked(st, st.frameImageIndex, cx, cy, cC);
+    const bool ok2 = read_pixel_locked(st, st.frameImageIndex, ox, oy, cO);
+    psp::log_printf("[layer] readback %s img=%u matteCenter(%d,%d) RGBA=(%d,%d,%d,%d)%s outside(%d,%d) RGBA=(%d,%d,%d,%d)%s", tag,
+                    st.frameImageIndex, cx, cy, (int)cC[0], (int)cC[1], (int)cC[2], (int)cC[3], ok1 ? "" : "(fail)", ox, oy,
+                    (int)cO[0], (int)cO[1], (int)cO[2], (int)cO[3], ok2 ? "" : "(fail)");
 }
 
 int apply_alpha_for_view_locked(const XrCompositionLayerProjectionView& pv, const MaskRect& rc) {
@@ -2072,7 +2170,9 @@ void toolbar_execute_locked(int btn, const XrCompositionLayerProjectionView* vie
                 tm.pos[0] = 0.0f; tm.pos[1] = 0.0f; tm.pos[2] = -2.0f;
                 tm.width = 12.0f; tm.height = 8.0f;
                 tm.radius = 0.0f; tm.feather = 0.0f;
-                tm.strength = 0.5f;
+                // Alpha backend: semi-transparent backdrop (0.5). Chroma backend: VD chroma-key has no
+                // partial transparency, so use a full key colour instead (strength 0).
+                tm.strength = (g_backend == Backend::Chroma) ? 0.0f : 0.5f;
                 g_mattes[g_matteCount] = tm;
                 g_activeMatte = g_matteCount;
                 g_matteCount++;
@@ -2512,9 +2612,28 @@ void setup_edit_actions(XrInstance instance, XrSession session) {
                        {g_edit.menu, "/user/hand/left/input/menu/click"},
                        {g_edit.menu, "/user/hand/right/input/menu/click"}});
     }
+    // Virtual Desktop / VDXR with Meta Quest Touch controllers: VDXR always maps Touch (Quest 1-3,
+    // 3S, Pro) to /interaction_profiles/oculus/touch_controller (VDXR action.cpp rebindControllerActions).
+    {
+        const char* touchProfiles[] = {"/interaction_profiles/oculus/touch_controller",
+                                       "/interaction_profiles/meta/touch_plus_controller",
+                                       "/interaction_profiles/meta/touch_controller_quest_2",
+                                       "/interaction_profiles/meta/touch_pro_controller"};
+        for (const char* prof : touchProfiles) {
+            suggest(prof, {{g_edit.aim, "/user/hand/left/input/aim/pose"},
+                           {g_edit.aim, "/user/hand/right/input/aim/pose"},
+                           {g_edit.select, "/user/hand/left/input/trigger/value"},
+                           {g_edit.select, "/user/hand/right/input/trigger/value"},
+                           {g_edit.squeeze, "/user/hand/left/input/squeeze/click"},
+                           {g_edit.squeeze, "/user/hand/right/input/squeeze/click"},
+                           {g_edit.stick, "/user/hand/left/input/thumbstick"},
+                           {g_edit.stick, "/user/hand/right/input/thumbstick"},
+                           {g_edit.menu, "/user/hand/left/input/menu/click"}});
+        }
+    }
     if (firstRejectedProfile[0] != '\0') {
-        psp::log_printf("[layer] edit: bytedance profiles rejected by runtime (e.g. %s -> %d); khr/simple_controller fallback is used",
-                        firstRejectedProfile, firstRejectedResult);
+        psp::log_printf("[layer] edit: some interaction profiles rejected by runtime (e.g. %s -> %d)", firstRejectedProfile,
+                        firstRejectedResult);
     }
     suggest("/interaction_profiles/khr/simple_controller",
             {{g_edit.aim, "/user/hand/left/input/aim/pose"},
@@ -3199,7 +3318,7 @@ XrResult XRAPI_CALL Hook_CreateSession(XrInstance instance, const XrSessionCreat
         g_swapchains.clear();
         g_device.Reset();
         g_ctx.Reset();
-        g_vs.Reset(); g_ps.Reset(); g_cb.Reset(); g_blendAlphaOnly.Reset(); g_blendUi.Reset();
+        g_vs.Reset(); g_ps.Reset(); g_cb.Reset(); g_blendAlphaOnly.Reset(); g_blendUi.Reset(); g_blendChroma.Reset();
         g_rasterizer.Reset(); g_depthDisabled.Reset();
         g_staging.Reset(); g_stagingFormat = -1;
         g_tbTex.Reset(); g_tbSrv.Reset(); g_tbSamp.Reset(); g_tbHash = 0;
@@ -3260,7 +3379,7 @@ XrResult XRAPI_CALL Hook_DestroySession(XrSession session) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_matteDirty && g_appIsTarget) save_matte_profile();
         g_swapchains.clear();
-        g_vs.Reset(); g_ps.Reset(); g_cb.Reset(); g_blendAlphaOnly.Reset(); g_blendUi.Reset();
+        g_vs.Reset(); g_ps.Reset(); g_cb.Reset(); g_blendAlphaOnly.Reset(); g_blendUi.Reset(); g_blendChroma.Reset();
         g_rasterizer.Reset(); g_depthDisabled.Reset();
         g_staging.Reset(); g_stagingFormat = -1;
         g_tbTex.Reset(); g_tbSrv.Reset(); g_tbSamp.Reset(); g_tbHash = 0;
@@ -3370,8 +3489,8 @@ XrResult XRAPI_CALL Hook_ReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
             SwapchainState& st = it->second;
             const int applied = apply_alpha_at_release_locked(st);
             if (applied > 0 && g_releaseAlphaLogs.fetch_add(1) < 3) {
-                psp::log_printf("[layer] alpha@release swapchain=%p image=%u rects=%zu applied=%d", (void*)swapchain, st.frameImageIndex,
-                                st.lastRects.size(), applied);
+                psp::log_printf("[layer] mask@release backend=%s swapchain=%p image=%u rects=%zu applied=%d", backend_name(g_backend),
+                                (void*)swapchain, st.frameImageIndex, st.lastRects.size(), applied);
             }
         }
     }
@@ -3439,7 +3558,8 @@ XrResult XRAPI_CALL Hook_EndFrame(XrSession session, const XrFrameEndInfo* frame
                 const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
                 projCopies.push_back(*proj);  // shallow copy: views pointer stays the app's
                 XrCompositionLayerProjection& copy = projCopies.back();
-                if (g_cfg.forceBlend) copy.layerFlags |= kAlphaLayerFlags;
+                // Alpha flags only for the PICO backend: VDXR has no alpha path (OPAQUE only).
+                if (g_cfg.forceBlend && g_backend == Backend::Alpha) copy.layerFlags |= kAlphaLayerFlags;
                 if (copy.views && copy.viewCount == 2) {
                     if (!g_anchorValid) capture_anchor(copy.views);  // fallback: first projection layer (already done above)
                     const bool doReadback = (frameNo < 2);
@@ -3462,7 +3582,16 @@ XrResult XRAPI_CALL Hook_EndFrame(XrSession session, const XrFrameEndInfo* frame
                             !sit->second.lastRects.empty()) {
                             log_readback_locked("endFrame-before", sit->second, sit->second.lastRects[0]);
                         }
-                        if (g_cfg.alphaPass && haveMp) alphaViews += apply_alpha_for_view_locked(pv, rc);
+                        // Alpha backend: the write is an overwrite (idempotent) -> do it in xrEndFrame
+                        // as well as at release. Chroma backend: the key-colour blend is not
+                        // idempotent for strength > 0, so only paint here on frames where the
+                        // release pass has not painted this swapchain yet (first frame / no rects).
+                        bool applyNow = g_cfg.alphaPass && haveMp;
+                        if (applyNow && g_backend == Backend::Chroma && sit != g_swapchains.end() &&
+                            !sit->second.lastRects.empty()) {
+                            applyNow = false;
+                        }
+                        if (applyNow) alphaViews += apply_alpha_for_view_locked(pv, rc);
                         if (doReadback && v == 0 && sit != g_swapchains.end() && sit->second.frameImageValid) {
                             log_readback_locked("endFrame-after", sit->second, rc);
                         }
@@ -3497,17 +3626,26 @@ XrResult XRAPI_CALL Hook_EndFrame(XrSession session, const XrFrameEndInfo* frame
     }
 
     XrFrameEndInfo fei = *frameEndInfo;
-    if (g_cfg.forceBlend) fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+    // Only the PICO backend forces ALPHA_BLEND. VDXR supports OPAQUE only and returns
+    // XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED for anything else, so the chroma backend leaves
+    // the app's blend mode untouched.
+    if (g_cfg.forceBlend && g_backend == Backend::Alpha) fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
     fei.layerCount = (uint32_t)layers.size();
     fei.layers = layers.empty() ? nullptr : layers.data();
 
     const XrResult r = g_nextEndFrame(session, &fei);
     const uint64_t frame = g_endFrameCount.fetch_add(1) + 1;
     if (frame <= 3 || frame % 600 == 0) {
-        psp::log_printf("[layer] xrEndFrame #%llu displayTime=%lld %s->%s layerCount=%u alphaViews=%d flags|=0x%llx -> result=%d",
+        char mode[80];
+        if (g_backend == Backend::Chroma) {
+            _snprintf_s(mode, sizeof(mode), _TRUNCATE, "chroma key=(%d,%d,%d)", (int)(g_cfg.keyRGB[0] + 0.5f), (int)(g_cfg.keyRGB[1] + 0.5f),
+                        (int)(g_cfg.keyRGB[2] + 0.5f));
+        } else {
+            _snprintf_s(mode, sizeof(mode), _TRUNCATE, "flags|=0x%llx", (unsigned long long)kAlphaLayerFlags);
+        }
+        psp::log_printf("[layer] xrEndFrame #%llu displayTime=%lld %s->%s layerCount=%u maskViews=%d %s -> result=%d",
                         (unsigned long long)frame, (long long)frameEndInfo->displayTime, blend_mode_name(origBlend),
-                        blend_mode_name(fei.environmentBlendMode), fei.layerCount, alphaViews, (unsigned long long)kAlphaLayerFlags,
-                        (int)r);
+                        blend_mode_name(fei.environmentBlendMode), fei.layerCount, alphaViews, mode, (int)r);
         if (frame <= 3) log_end_frame_layers(&fei);
     }
     return r;
@@ -3570,6 +3708,63 @@ XrResult XRAPI_CALL PSPPortal_xrGetInstanceProcAddr(XrInstance instance, const c
     return r;
 }
 
+// True if the next runtime in the chain advertises the given instance extension (queried through
+// the next global xrEnumerateInstanceExtensionProperties before the instance is created).
+bool next_supports_instance_extension(const char* name) {
+    if (!g_nextGipa) return false;
+    PFN_xrEnumerateInstanceExtensionProperties fn = nullptr;
+    if (XR_FAILED(g_nextGipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
+                             reinterpret_cast<PFN_xrVoidFunction*>(&fn))) || !fn) {
+        return false;
+    }
+    uint32_t count = 0;
+    if (XR_FAILED(fn(nullptr, 0, &count, nullptr)) || count == 0 || count > 1024) return false;
+    std::vector<XrExtensionProperties> props(count);
+    for (uint32_t i = 0; i < count; ++i) props[i] = XrExtensionProperties{XR_TYPE_EXTENSION_PROPERTIES};
+    if (XR_FAILED(fn(nullptr, count, &count, props.data()))) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(props[i].extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+std::string lower_copy(std::string s) {
+    for (auto& ch : s) ch = (char)tolower((unsigned char)ch);
+    return s;
+}
+
+// After xrCreateInstance: query the runtime name (xrGetInstanceProperties) and pick the passthrough
+// backend.  PICO XR Runtime (PicoStreamingXR) -> alpha (ALPHA_BLEND + alpha channel);
+// VirtualDesktopXR -> chroma (VD "VR Passthrough" chroma-key colour). PSP_BACKEND overrides.
+void resolve_runtime_backend(XrInstance inst) {
+    g_runtimeName.clear();
+    g_runtimeVersion.clear();
+    g_runtimeIsVDXR = false;
+    if (inst != XR_NULL_HANDLE && g_nextGipa) {
+        PFN_xrGetInstanceProperties gp = nullptr;
+        if (XR_SUCCEEDED(g_nextGipa(inst, "xrGetInstanceProperties", reinterpret_cast<PFN_xrVoidFunction*>(&gp))) && gp) {
+            XrInstanceProperties p{XR_TYPE_INSTANCE_PROPERTIES};
+            if (XR_SUCCEEDED(gp(inst, &p))) {
+                g_runtimeName = p.runtimeName;
+                char ver[64];
+                _snprintf_s(ver, sizeof(ver), _TRUNCATE, "%u.%u.%u", XR_VERSION_MAJOR(p.runtimeVersion),
+                            XR_VERSION_MINOR(p.runtimeVersion), XR_VERSION_PATCH(p.runtimeVersion));
+                g_runtimeVersion = ver;
+            }
+        }
+    }
+    const std::string low = lower_copy(g_runtimeName);
+    g_runtimeIsVDXR = (low.find("virtualdesktop") != std::string::npos) || (low.find("vdxr") != std::string::npos);
+    Backend b = Backend::Alpha;
+    if (g_cfg.backend == "chroma") b = Backend::Chroma;
+    else if (g_cfg.backend == "alpha") b = Backend::Alpha;
+    else b = g_runtimeIsVDXR ? Backend::Chroma : Backend::Alpha;
+    g_backend = b;
+    psp::log_printf("[layer] runtime: name='%s' version='%s' vdxr=%d -> backend=%s (cfg=%s, key=(%d,%d,%d))", g_runtimeName.c_str(),
+                    g_runtimeVersion.c_str(), (int)g_runtimeIsVDXR, backend_name(g_backend), g_cfg.backend.c_str(),
+                    (int)(g_cfg.keyRGB[0] + 0.5f), (int)(g_cfg.keyRGB[1] + 0.5f), (int)(g_cfg.keyRGB[2] + 0.5f));
+}
+
 void reset_hooks_for_new_instance() {
     g_nextGetSystem = nullptr;
     g_nextGetSystemProperties = nullptr;
@@ -3597,6 +3792,10 @@ XrResult XRAPI_CALL PSPPortal_xrCreateApiLayerInstance(const XrInstanceCreateInf
     if (!g_nextGipa || !g_nextCreateInstance) return XR_ERROR_INITIALIZATION_FAILED;
 
     reset_hooks_for_new_instance();
+    g_backend = Backend::Alpha;
+    g_runtimeName.clear();
+    g_runtimeVersion.clear();
+    g_runtimeIsVDXR = false;
     g_endFrameCount.store(0);
     g_lastBlendMode.store(0xFFFFFFFFu);
     g_lastLayerCount.store(0xFFFFFFFFu);
@@ -3642,10 +3841,12 @@ XrResult XRAPI_CALL PSPPortal_xrCreateApiLayerInstance(const XrInstanceCreateInf
     }
 
     psp::log_printf("[layer] ---- xrCreateInstance: app='%s' appVersion=%u engine='%s' engineVersion=%u api=%u.%u.%u "
-                    "extensions=%u layers=%u | target=%d disabled=%d forceBlend=%d alphaPass=%d hole=(%.3f,%.3f,%.3f,%.3f) holeDist=%.2f ----",
+                    "extensions=%u layers=%u | target=%d disabled=%d forceBlend=%d alphaPass=%d backendCfg=%s key=(%d,%d,%d) "
+                    "hole=(%.3f,%.3f,%.3f,%.3f) holeDist=%.2f ----",
                     ai.applicationName, ai.applicationVersion, ai.engineName, ai.engineVersion, XR_VERSION_MAJOR(ai.apiVersion),
                     XR_VERSION_MINOR(ai.apiVersion), XR_VERSION_PATCH(ai.apiVersion), info->enabledExtensionCount,
                     info->enabledApiLayerCount, (int)g_appIsTarget, (int)g_cfg.disabled, (int)g_cfg.forceBlend, (int)g_cfg.alphaPass,
+                    g_cfg.backend.c_str(), (int)(g_cfg.keyRGB[0] + 0.5f), (int)(g_cfg.keyRGB[1] + 0.5f), (int)(g_cfg.keyRGB[2] + 0.5f),
                     g_cfg.hole[0], g_cfg.hole[1], g_cfg.hole[2], g_cfg.hole[3], g_cfg.holeDist);
     for (uint32_t i = 0; i < info->enabledExtensionCount && info->enabledExtensionNames; ++i) {
         psp::log_printf("[layer]   requested extension: %s", info->enabledExtensionNames[i]);
@@ -3659,6 +3860,8 @@ XrResult XRAPI_CALL PSPPortal_xrCreateApiLayerInstance(const XrInstanceCreateInf
     // (XR_ERROR_PATH_UNSUPPORTED) unless that extension is enabled. Add it to the instance's
     // enabled extension list for target apps so our action set can bind the real PICO controller
     // profile (trigger / thumbstick / menu / squeeze).
+    // Only PICO runtimes advertise XR_BD_controller_interaction (VDXR does not; enabling an
+    // unadvertised extension makes xrCreateInstance fail with XR_ERROR_EXTENSION_NOT_PRESENT).
     XrInstanceCreateInfo infoWithExt = *info;
     std::vector<const char*> extNames;
     if (g_appIsTarget) {
@@ -3667,13 +3870,17 @@ XrResult XRAPI_CALL PSPPortal_xrCreateApiLayerInstance(const XrInstanceCreateInf
             if (info->enabledExtensionNames[i] && std::strcmp(info->enabledExtensionNames[i], "XR_BD_controller_interaction") == 0) hasBD = true;
         }
         if (!hasBD) {
-            extNames.reserve(info->enabledExtensionCount + 1);
-            for (uint32_t i = 0; i < info->enabledExtensionCount && info->enabledExtensionNames; ++i) extNames.push_back(info->enabledExtensionNames[i]);
-            extNames.push_back("XR_BD_controller_interaction");
-            infoWithExt.enabledExtensionCount = (uint32_t)extNames.size();
-            infoWithExt.enabledExtensionNames = extNames.data();
-            psp::log_printf("[layer] appended XR_BD_controller_interaction to the app's enabled extensions (%u -> %u)", info->enabledExtensionCount,
-                            infoWithExt.enabledExtensionCount);
+            if (next_supports_instance_extension("XR_BD_controller_interaction")) {
+                extNames.reserve(info->enabledExtensionCount + 1);
+                for (uint32_t i = 0; i < info->enabledExtensionCount && info->enabledExtensionNames; ++i) extNames.push_back(info->enabledExtensionNames[i]);
+                extNames.push_back("XR_BD_controller_interaction");
+                infoWithExt.enabledExtensionCount = (uint32_t)extNames.size();
+                infoWithExt.enabledExtensionNames = extNames.data();
+                psp::log_printf("[layer] appended XR_BD_controller_interaction to the app's enabled extensions (%u -> %u)", info->enabledExtensionCount,
+                                infoWithExt.enabledExtensionCount);
+            } else {
+                psp::log_printf("[layer] runtime does not advertise XR_BD_controller_interaction; extension not appended (non-PICO runtime: chroma backend)");
+            }
         }
     }
 
@@ -3684,6 +3891,7 @@ XrResult XRAPI_CALL PSPPortal_xrCreateApiLayerInstance(const XrInstanceCreateInf
     *instance = outInstance;
     g_lastInstance = XR_SUCCEEDED(r) ? outInstance : XR_NULL_HANDLE;
     psp::log_printf("[layer] xrCreateInstance -> result=%d instance=%p", (int)r, (void*)outInstance);
+    if (XR_SUCCEEDED(r)) resolve_runtime_backend(outInstance);
     return r;
 }
 

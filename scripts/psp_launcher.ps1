@@ -98,17 +98,19 @@ function Get-Status {
         $items += [pscustomobject]@{ Name = '层注册'; Status = 'FAIL'; Detail = '未注册 (HKCU\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit)'; Fix = 'layer' }
     }
 
-    # 3. active OpenXR runtime
+    # 3. active OpenXR runtime: PicoStreamingXR -> alpha backend; Virtual Desktop VDXR -> chroma backend
     $rt = (Get-ItemProperty $runtimeKey).ActiveRuntime
     if ($rt -and (Test-Path $rt) -and ($rt -match 'picostreaming|PICO')) {
-        $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'OK'; Detail = "ActiveRuntime = $rt"; Fix = '' }
+        $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'OK'; Detail = "ActiveRuntime = $rt  [PicoStreamingXR → alpha 后端]"; Fix = '' }
+    } elseif ($rt -and (Test-Path $rt) -and ($rt -match 'virtualdesktop')) {
+        $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'OK'; Detail = "ActiveRuntime = $rt  [VDXR → chroma-key 后端：VD 内开启 Streaming > VR Passthrough > Environment，key 色 0,0,180，Similarity/Smoothness 约 12%，VR 帧率 ≤ 90；Advanced 里勾选 Forward tracking data to PC]"; Fix = '' }
     } elseif ($rt) {
-        $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'FAIL'; Detail = "当前为 $rt（需要 PicoStreamingXR）"; Fix = 'runtime' }
+        $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'FAIL'; Detail = "当前为 $rt（需要 PicoStreamingXR 或 Virtual Desktop 的 VDXR）"; Fix = 'runtime' }
     } else {
         $items += [pscustomobject]@{ Name = 'OpenXR 运行时'; Status = 'FAIL'; Detail = '未设置 ActiveRuntime'; Fix = 'runtime' }
     }
     if (-not (Test-Path $picoRuntimeJson)) {
-        $items += [pscustomobject]@{ Name = 'PICO 运行时文件'; Status = 'FAIL'; Detail = "未找到 $picoRuntimeJson（未安装 PICO Streaming Service？）"; Fix = '' }
+        $items += [pscustomobject]@{ Name = 'PICO 运行时文件'; Status = 'WARN'; Detail = "未找到 $picoRuntimeJson（未安装 PICO Streaming Service？仅用 VDXR 时可忽略）"; Fix = '' }
     }
 
     # 4. iRacing OpenXR ini

@@ -375,6 +375,24 @@ scripts\run_testapp.bat --mode gradient --seconds 20
 
 - 用户实测通过：换车进入后车辆信息刷新 → 层采信新鲜 `current_car.txt` → 按 `car_map.txt` 自动切槽；未映射的车保留用户当前槽；`绑定本车` 正常写入（toast 提示）。里程碑 6 完成。
 
+### 6.17 里程碑 7：Virtual Desktop / VDXR（chroma-key 后端）+ Quest Touch（2026-12-31 00:35）
+
+- 结论依据（VDXR 开源版 `mbucchia/VirtualDesktop-OpenXR` main @ 2026-12-29）：`system.cpp:255` `xrEnumerateEnvironmentBlendModes` 只返回 `OPAQUE`；`frame.cpp:362` 非 OPAQUE 返回 `XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED`；layer 0 的 alpha 不参与环境混合（交给 VD 的纹理 `B8G8R8A8_UNORM`）；`instance.cpp:356` `runtimeName = "VirtualDesktopXR"`。VD 的透视 = 头显端 **VR Passthrough chroma-key**（配置 key 色 / Similarity / Smoothness / Opacity，帧率 ≤ 90）。所以 alpha 后端在 VDXR 上会让每帧失败，需要 chroma 后端。
+- 层改动：
+  1. `enum class Backend { Alpha, Chroma }`；`resolve_runtime_backend()`：`xrCreateInstance` 成功后经 next `xrGetInstanceProperties` 读 `runtimeName`（日志 `runtime: name='...' version='...' vdxr=… -> backend=… (cfg=…, key=(…))`）；`PSP_BACKEND=auto|alpha|chroma`（默认 auto：VDXR→chroma，其余→alpha），`PSP_KEY=R,G,B`（sRGB 0–255，默认 `0,0,180`）。
+  2. chroma 着色 pass（pass id 2）：`return float4(g_key.rgb, 1.0 - alpha)`；cbuffer 末尾 `float4 g_key`，`MaskParams.key[4]` 在 `build_mask_params_locked` 按交换链格式编码（sRGB 目标用 `srgb_to_linear`，UNORM 直接用原值；缺格式时按 sRGB）。新 blend state `g_blendChroma`（SRC_ALPHA / INV_SRC_ALPHA，只写 RGB，保留 alpha）；`draw_matte_locked` 按后端选 pass 0+alphaOnly 或 pass 2+blendChroma，UI pass 不变。
+  3. `xrEndFrame`：仅 alpha 后端强制 `ALPHA_BLEND` 和 layer flags 0x6；chroma 后端保留应用 OPAQUE、不动 flags，日志尾部 `chroma key=(0,0,180)`。chroma 下若该交换链已有 `lastRects`（release 已画过）则跳过 endFrame 的重复绘制（色键混合在 strength>0 时不是幂等的；alpha 覆写幂等，不受影响）。`mask@release backend=…` 日志。
+  4. 格式：`is_alpha_capable_color_format` 增加 `B8G8R8X8_UNORM/SRGB (88/93)`；回读改为 RGBA（`read_pixel_locked`，按格式做 BGRA→RGBA）。
+  5. 扩展门控：`next_supports_instance_extension()` 通过 next `xrEnumerateInstanceExtensionProperties`（公开 4 参数签名，layerName 传 nullptr）枚举；只有运行时声明了 `XR_BD_controller_interaction` 才追加（PICO：追加；VDXR：不追加，避免 `EXTENSION_NOT_PRESENT`）。
+  6. Quest Touch 绑定：对 `/interaction_profiles/oculus/touch_controller`（VDXR 对 Touch 手柄固定用这个）+ `meta/touch_plus_controller`、`meta/touch_controller_quest_2`、`meta/touch_pro_controller` 建议：aim pose、trigger/value（布尔动作绑 float，VDXR 按 >0.5 判真）、squeeze/click、thumbstick、左 menu/click；日志「some interaction profiles rejected by runtime」措辞改中性。注意 VDXR `xrAttachSessionActionSets` 只允许一次附加（`XR_ERROR_ACTIONSETS_ALREADY_ATTACHED`）——层在 `xrCreateSession` 内就 attach；iRacing 不自建 action set，所以不冲突。VD 需 Advanced Options → Forward tracking data to PC。
+  7. 描图背景在 chroma 后端用 strength 0（全 key 色；色键无半透明）。
+  8. 启动器：ActiveRuntime 接受 picostreaming（alpha 后端）或 virtualdesktop（VDXR，提示 VD 设置）；PICO 运行时文件缺失改为 WARN。
+- 本地验证（本机同时装有 PICO Streaming Service 与 Virtual Desktop Streamer）：
+  - PICO auto：`runtime: name='PICO XR Runtime' version='1.1.46' vdxr=0 -> backend=alpha`；`appended XR_BD_controller_interaction (1 -> 2)`；`xrEndFrame OPAQUE->ALPHA_BLEND … flags|=0x6`；回读 `matteCenter RGBA=(237,89,225,0)`（A=0）✓
+  - PICO 上强制 `PSP_BACKEND=chroma`：`backend=chroma`；`xrEndFrame #1 OPAQUE->OPAQUE … chroma key=(0,0,180)`；回读 `matteCenter RGBA=(0,0,180,0)`（精确 key 色），`outside RGBA=(48,89,149,255)` 不变 ✓
+  - `XR_RUNTIME_JSON=…\Virtual Desktop Streamer\OpenXR\virtualdesktop-openxr.json` 跑 testapp：`Runtime: VirtualDesktopXR 1.1.0`；`runtime: name='VirtualDesktopXR' version='1.1.0' vdxr=1 -> backend=chroma (cfg=auto)`；`runtime does not advertise XR_BD_controller_interaction; extension not appended`；`xrCreateInstance -> result=0`；随后 `xrGetSystem` → -35 `FORM_FACTOR_UNAVAILABLE`（VD 未连接头显，符合预期）✓
+  - 待真机：Quest 3 / 3S 走 VD（VR Passthrough 开 Environment、key 0,0,180、帧率 ≤ 90、Forward tracking data to PC）进 iRacing 端到端验证。
+
 ## 7. 之后（里程碑 2+）
 
 1. iRacing Test Drive 实测当前层（固定中央洞）→ 确认 H1' 与 iRacing 的 swapchain 布局（`layer.log`）。
